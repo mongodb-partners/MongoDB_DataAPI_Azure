@@ -1,143 +1,253 @@
-import azure.functions as func
-import logging
+"""
+Changelog:
+- 2026-08-18: Fixed ObjectId handling so responses serialize nested MongoDB ObjectIds reliably.
+- 2026-08-18: Added request-side ObjectId normalization for filters, updates, inserted documents, and pipelines.
+- 2026-08-18: Corrected updateOne/deleteOne route comparisons that previously prevented single-document operations from running.
+- 2026-08-18: Improved inline documentation and helper function names for maintainability.
+"""
+
 import json
-import traceback
+import logging
 import os
-from pymongo import MongoClient
-from bson import ObjectId
+import traceback
 from datetime import datetime
+
+import azure.functions as func
+from bson import ObjectId
+from pymongo import MongoClient
 
 app = func.FunctionApp(http_auth_level=func.AuthLevel.FUNCTION)
 
+# Controls whether ObjectId values are converted to strings before JSON serialization.
+# This should remain enabled for HTTP responses because ObjectId is not JSON serializable.
+ENABLE_OBJECTID_CONVERSION = os.getenv("ENABLE_OBJECTID_CONVERSION", "true").lower() == "true"
+
+
+class MongoJSONEncoder(json.JSONEncoder):
+    """JSON encoder that serializes MongoDB-specific and datetime values safely."""
+
+    def default(self, value):
+        if isinstance(value, datetime):
+            return value.isoformat()
+        if ENABLE_OBJECTID_CONVERSION and isinstance(value, ObjectId):
+            return str(value)
+        return super().default(value)
+
+
+def serialize_mongo_types(value):
+    """
+    Recursively convert MongoDB-specific Python types into JSON-safe values.
+
+    Why this exists:
+    - MongoDB returns ObjectId instances, including nested ObjectIds inside arrays or subdocuments.
+    - json.dumps() cannot serialize ObjectId directly.
+    - Converting only top-level `_id` fields is not enough because ObjectIds may appear anywhere.
+    """
+    if isinstance(value, list):
+        return [serialize_mongo_types(item) for item in value]
+
+    if isinstance(value, dict):
+        return {key: serialize_mongo_types(item) for key, item in value.items()}
+
+    if ENABLE_OBJECTID_CONVERSION and isinstance(value, ObjectId):
+        return str(value)
+
+    return value
+
+
+def normalize_objectid_inputs(value):
+    """
+    Recursively convert extended-JSON ObjectId payloads into bson.ObjectId.
+
+    Supported request formats:
+    - {"_id": "507f1f77bcf86cd799439011"}
+    - {"_id": {"$oid": "507f1f77bcf86cd799439011"}}
+    - nested structures inside filters, updates, inserted documents, and pipelines
+
+    Plain strings are preserved unless they are used in MongoDB ObjectId-specific wrappers.
+    This avoids incorrectly converting ordinary string fields that merely look like ObjectIds.
+    """
+    if isinstance(value, list):
+        return [normalize_objectid_inputs(item) for item in value]
+
+    if isinstance(value, dict):
+        if set(value.keys()) == {"$oid"} and ObjectId.is_valid(value["$oid"]):
+            return ObjectId(value["$oid"])
+        return {key: normalize_objectid_inputs(item) for key, item in value.items()}
+
+    return value
+
+
+def normalize_id_filter(filter_value):
+    """
+    Convert `_id` filter values to ObjectId when the caller supplies valid string values.
+
+    This fixes the common failure mode where MongoDB stores `_id` as ObjectId,
+    but the API receives `_id` as a JSON string and queries fail to match.
+    """
+    normalized_filter = normalize_objectid_inputs(filter_value)
+
+    if not isinstance(normalized_filter, dict) or "_id" not in normalized_filter:
+        return normalized_filter
+
+    id_value = normalized_filter["_id"]
+
+    if isinstance(id_value, str) and ObjectId.is_valid(id_value):
+        normalized_filter["_id"] = ObjectId(id_value)
+    elif isinstance(id_value, dict):
+        normalized_filter["_id"] = normalize_objectid_inputs(id_value)
+
+    return normalized_filter
+
+
 def connect_to_mongodb():
+    """Create and return a MongoDB client using the configured Atlas connection string."""
     conn_str = os.environ.get("MONGODBATLAS_CLUSTER_CONNECTIONSTRING")
     if not conn_str:
         raise Exception("MongoDB connection string not found in environment variables.")
+
     try:
-        client = MongoClient(conn_str)
-        return client
-    except Exception as e:
-        logging.error(f"Error connecting to MongoDB: {e}")
+        return MongoClient(conn_str)
+    except Exception as exc:
+        logging.error(f"Error connecting to MongoDB: {exc}")
         raise
 
 
 def success_response(body):
+    """Return a JSON HTTP response with MongoDB-safe serialization applied."""
+    safe_body = serialize_mongo_types(body)
     return func.HttpResponse(
-        json.dumps(body, cls=DateTimeEncoder),
+        json.dumps(safe_body, cls=MongoJSONEncoder),
         status_code=200,
-        mimetype="application/json"
+        mimetype="application/json",
     )
 
+
 def error_response(err):
-    error_message = str(err)
+    """Return a standard JSON error response."""
     return func.HttpResponse(
-        error_message,
+        json.dumps({"error": str(err)}),
         status_code=400,
-        mimetype="application/json"
+        mimetype="application/json",
     )
-# Used to convert datetime object(s) to string
-class DateTimeEncoder(json.JSONEncoder):
-    def default(self, o):
-        if isinstance(o, datetime):
-            return o.isoformat()
-        return super().default(o)
-    
-@app.route(route="mdb_dataapi/action/{operation}",methods=['POST'])
+
+
+@app.route(route="mdb_dataapi/action/{operation}", methods=["POST"])
 def mongodb_dataapi_replace(req: func.HttpRequest) -> func.HttpResponse:
-    logging.info('Python HTTP trigger function processed a request.')
+    """
+    Azure Function entry point that mimics selected MongoDB Data API operations.
+
+    Supported operations:
+    - findOne
+    - find
+    - insertOne
+    - insertMany
+    - updateOne
+    - updateMany
+    - deleteOne
+    - deleteMany
+    - aggregate
+    """
+    logging.info("Python HTTP trigger function processed a request.")
 
     client = None
 
     try:
         payload = req.get_json()
         client = connect_to_mongodb()
-        op = req.route_params.get('operation')
-        # logging.info(op)
-        db,coll =  payload.get('database'),payload.get('collection')
-        # logging.info(db)
-        # logging.info(coll)  
+        op = req.route_params.get("operation")
+        db = payload.get("database")
+        coll = payload.get("collection")
+
+        if not db or not coll:
+            return error_response("Both 'database' and 'collection' are required.")
+
+        collection = client[db][coll]
+
         if op == "findOne":
-            filter_op = payload['filter'] if 'filter' in payload else {}
-            projection = payload['projection'] if 'projection' in payload else {}
-            result = {"document": client[db][coll].find_one(filter_op, projection)}
-            # print("*************")
-            # print(result)
-            # print("*************")
-            if result['document'] is not None:
-                if isinstance(result['document']['_id'], ObjectId):
-                    result['document']['_id'] = str(result['document']['_id'])
+            filter_op = normalize_id_filter(payload.get("filter", {}))
+            projection = payload.get("projection", {})
+            result = {"document": collection.find_one(filter_op, projection)}
+
         elif op == "find":
             agg_query = []
+            filter_op = normalize_id_filter(payload.get("filter", {}))
 
-            if 'filter' in payload and payload['filter'] != {}:
-                agg_query.append({"$match": payload['filter']})
-
-            if "sort" in payload and payload['sort'] != {}:
-                agg_query.append({"$sort": payload['sort']})
-
+            if filter_op:
+                agg_query.append({"$match": filter_op})
+            if payload.get("sort"):
+                agg_query.append({"$sort": payload["sort"]})
             if "skip" in payload:
-                agg_query.append({"$skip": payload['skip']})
+                agg_query.append({"$skip": payload["skip"]})
+            if "limit" in payload:
+                agg_query.append({"$limit": payload["limit"]})
+            if payload.get("projection"):
+                agg_query.append({"$project": payload["projection"]})
 
-            if 'limit' in payload:
-                agg_query.append({"$limit": payload['limit']})
-
-            if "projection" in payload and payload['projection'] != {}:
-                agg_query.append({"$project": payload['projection']})
-
-            result = {"documents": list(client[db][coll].aggregate(agg_query))}
-            for obj in result['documents']:
-                if isinstance(obj['_id'], ObjectId):
-                    obj['_id'] = str(obj['_id'])
+            result = {"documents": list(collection.aggregate(agg_query))}
 
         elif op == "insertOne":
-            if "document" not in payload or payload['document'] == {}:
+            document = payload.get("document")
+            if not document:
                 return error_response("Send a document to insert")
-            insert_op = client[db][coll].insert_one(payload['document'])
-            result = {"insertedId": str(insert_op.inserted_id)}
+
+            insert_op = collection.insert_one(normalize_objectid_inputs(document))
+            result = {"insertedId": insert_op.inserted_id}
 
         elif op == "insertMany":
-            if "documents" not in payload or payload['documents'] == {}:
-                return error_response("Send a document to insert")
-            insert_op = client[db][coll].insert_many(payload['documents'])
-            result = {"insertedIds": [str(_id) for _id in insert_op.inserted_ids]}
+            documents = payload.get("documents")
+            if not documents:
+                return error_response("Send documents to insert")
+
+            insert_op = collection.insert_many(normalize_objectid_inputs(documents))
+            result = {"insertedIds": insert_op.inserted_ids}
 
         elif op in ["updateOne", "updateMany"]:
-            payload['upsert'] = payload['upsert'] if 'upsert' in payload else False
-            if "_id" in payload['filter']:
-                payload['filter']['_id'] = ObjectId(payload['filter']['_id'])
-            if op == "/updateOne":
-                update_op = client[db][coll].update_one(payload['filter'], payload['update'], upsert=payload['upsert'])
+            filter_op = normalize_id_filter(payload.get("filter", {}))
+            update_op_payload = normalize_objectid_inputs(payload.get("update", {}))
+            upsert = payload.get("upsert", False)
+
+            if not update_op_payload:
+                return error_response("Send an update document")
+
+            if op == "updateOne":
+                update_op = collection.update_one(filter_op, update_op_payload, upsert=upsert)
             else:
-                update_op = client[db][coll].update_many(payload['filter'], payload['update'], upsert=payload['upsert'])
-            result = {"matchedCount": update_op.matched_count, "modifiedCount": update_op.modified_count}
+                update_op = collection.update_many(filter_op, update_op_payload, upsert=upsert)
+
+            result = {
+                "matchedCount": update_op.matched_count,
+                "modifiedCount": update_op.modified_count,
+                "upsertedId": update_op.upserted_id,
+            }
 
         elif op in ["deleteOne", "deleteMany"]:
-            payload['filter'] = payload['filter'] if 'filter' in payload else {}
-            if "_id" in payload['filter']:
-                payload['filter']['_id'] = ObjectId(payload['filter']['_id'])
-            if op == "/deleteOne":
-                result = {"deletedCount": client[db][coll].delete_one(payload['filter']).deleted_count}
+            filter_op = normalize_id_filter(payload.get("filter", {}))
+
+            if op == "deleteOne":
+                delete_op = collection.delete_one(filter_op)
             else:
-                result = {"deletedCount": client[db][coll].delete_many(payload['filter']).deleted_count}
+                delete_op = collection.delete_many(filter_op)
+
+            result = {"deletedCount": delete_op.deleted_count}
 
         elif op == "aggregate":
-            if "pipeline" not in payload or payload['pipeline'] == []:
+            pipeline = payload.get("pipeline", [])
+            if not pipeline:
                 return error_response("Send a pipeline")
-            docs = list(client[db][coll].aggregate(payload['pipeline']))
-            for obj in docs:
-                if isinstance(obj['_id'], ObjectId):
-                    obj['_id'] = str(obj['_id'])
-            result = {"documents": docs}
+
+            result = {"documents": list(collection.aggregate(normalize_objectid_inputs(pipeline)))}
 
         else:
             return error_response("Not a valid operation")
 
         return success_response(result)
 
-    except Exception as e:
-        print(traceback.format_exc())
-        return error_response(e)
+    except Exception as exc:
+        logging.error(traceback.format_exc())
+        return error_response(exc)
 
     finally:
         if client:
             client.close()
+

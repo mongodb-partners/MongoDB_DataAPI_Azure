@@ -90,7 +90,33 @@ See below curl as an example:
     }'
 ```
 Refer to the [swagger file](https://github.com/mongodb-partners/MongoDB_DataAPI_Azure/blob/main/MongoDB_clean_swagger.json) for the structure of each of the APIs.
+
+## ObjectId request and response behavior
+
+This function now handles MongoDB `ObjectId` values explicitly so that queries and responses behave more like a MongoDB-aware API.
+
+### Responses
+- Any MongoDB `ObjectId` returned by MongoDB is serialized as a string in the JSON response.
+- This applies recursively, including nested documents and arrays, not just top-level `_id` fields.
+
+### Requests
+- When filtering by `_id`, you may send either:
+  - a plain string ObjectId, for example:
+    - `{"_id": "507f1f77bcf86cd799439011"}`
+  - extended JSON, for example:
+    - `{"_id": {"$oid": "507f1f77bcf86cd799439011"}}`
+- Extended JSON `{"$oid": "..."}` is also supported in nested request payloads such as:
+  - filters
+  - update documents
+  - insert documents
+  - aggregation pipelines
+
+### Important note
+- Plain string values are not automatically converted to `ObjectId` everywhere.
+- Automatic conversion is intentionally limited to `_id` filters and explicit `{"$oid": "..."}` wrappers so ordinary string fields are not changed unexpectedly.
+
 ## Known issues and limitations
+
 
 Please follow this [link](https://learn.microsoft.com/en-us/azure/azure-functions/functions-scale) for the known limitations with the Azure functions like time outs and other service limits for each resource plans.
 
