@@ -1,5 +1,6 @@
 """
 Changelog:
+- 2026-08-18: Stopped auto-converting plain `_id` strings to ObjectId so string-based `_id` values remain supported.
 - 2026-08-18: Replaced aggregate-based find logic with native MongoDB find(), sort(), skip(), and limit().
 - 2026-08-18: Added recursive _id filter normalization for nested operators such as $or, $and, $in, and $eq.
 - 2026-08-18: Split bad-request and internal-server-error responses for clearer API behavior.
@@ -8,6 +9,7 @@ Changelog:
 - 2026-08-18: Corrected updateOne/deleteOne route comparisons that previously prevented single-document operations from running.
 - 2026-08-18: Improved inline documentation and helper function names for maintainability.
 """
+
 
 
 import json
@@ -83,11 +85,14 @@ def normalize_objectid_inputs(value):
 
 
 def convert_id_value_for_filter(value):
-    """Convert ObjectId-compatible filter values, including operator expressions, recursively."""
-    value = normalize_objectid_inputs(value)
+    """
+    Normalize `_id` filter values without guessing whether plain strings should be ObjectId.
 
-    if isinstance(value, str) and ObjectId.is_valid(value):
-        return ObjectId(value)
+    Only explicit extended JSON ObjectId wrappers such as `{ "$oid": "..." }`
+    are converted. Plain strings are preserved so collections that store string
+    `_id` values continue to work correctly.
+    """
+    value = normalize_objectid_inputs(value)
 
     if isinstance(value, list):
         return [convert_id_value_for_filter(item) for item in value]
@@ -99,15 +104,21 @@ def convert_id_value_for_filter(value):
 
 
 
+
 def normalize_id_filter(filter_value):
     """
-    Recursively convert `_id` filter values to ObjectId across nested MongoDB operators.
+    Recursively normalize `_id` filters across nested MongoDB operators.
 
     This supports filters such as:
     - {"_id": "507f1f77bcf86cd799439011"}
     - {"_id": {"$in": ["507f1f77bcf86cd799439011"]}}
+    - {"_id": {"$in": [{"$oid": "507f1f77bcf86cd799439011"}]}}
     - {"$or": [{"_id": "507f1f77bcf86cd799439011"}, {"status": "A"}]}
+
+    Plain string `_id` values are preserved. Only explicit `{"$oid": "..."}`
+    values are converted to ObjectId.
     """
+
     filter_value = normalize_objectid_inputs(filter_value)
 
     if isinstance(filter_value, list):

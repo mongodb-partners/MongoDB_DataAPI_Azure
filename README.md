@@ -114,9 +114,9 @@ This function now handles MongoDB `ObjectId` values explicitly so that queries a
 
 ### Requests
 - When filtering by `_id`, you may send either:
-  - a plain string ObjectId, for example:
+  - a plain string value, for example:
     - `{"_id": "507f1f77bcf86cd799439011"}`
-  - extended JSON, for example:
+  - extended JSON for an actual ObjectId, for example:
     - `{"_id": {"$oid": "507f1f77bcf86cd799439011"}}`
 - Extended JSON `{"$oid": "..."}` is also supported in nested request payloads such as:
   - filters
@@ -125,8 +125,10 @@ This function now handles MongoDB `ObjectId` values explicitly so that queries a
   - aggregation pipelines
 
 ### Important note
-- Plain string values are not automatically converted to `ObjectId` everywhere.
-- Automatic conversion is intentionally limited to `_id` filters and explicit `{"$oid": "..."}` wrappers so ordinary string fields are not changed unexpectedly.
+- Plain string `_id` values are preserved as strings.
+- The function does **not** automatically convert plain `_id` strings into `ObjectId`, because MongoDB collections may legitimately use string `_id` values.
+- Only explicit `{"$oid": "..."}` wrappers are converted to MongoDB `ObjectId` values.
+
 
 ## Known issues and limitations
 
